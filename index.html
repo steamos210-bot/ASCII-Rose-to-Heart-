@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Rose to Heart (ASCII)</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; }
+  .hint { color: #4a3a40; font: 12px monospace; position: fixed; bottom: 8px; width: 100%; text-align: center; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="hint" id="hint">rendering...</div>
+<script>
+// ---------------------------------------------------------------------------
+// The rose is a real 3D model, lit and rendered on the GPU every frame (wind,
+// spin, petal flutter). Each frame is shrunk to a character grid and every
+// cell becomes one ASCII glyph in that cell's colour. God rays are ASCII too.
+// ---------------------------------------------------------------------------
+const COLS = 200, ROWS = 160;          // character grid
+const SX = 3, SY = 5;                  // render pixels per cell (cell aspect 0.6)
+const BW = COLS * SX, BH = ROWS * SY;  // render buffer
+const RAMP = " .'`^\",:;Il!i><~+_-?][}{1)(|\\/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$";
+const RAYS = " .`'-:;\\";
+
+const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a)); return t * t * (3 - 2 * t); };
+const norm = v => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; };
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const lerp3 = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+
+const KEY = norm([-0.55, 0.7, 0.65]);
+const FILL = norm([0.8, -0.1, 0.4]);
+const HALF = norm([KEY[0], KEY[1], KEY[2] + 1]);
+const grain = Array.from({ length: COLS * ROWS }, () => Math.random() - 0.5);
+
+// average colour + coverage of one cell -> glyph + colour
+function cellFrom(ar, ag, ab, cov, i) {
+  if (cov <= 0) return null;
+  const lum = 0.2126 * ar * ar + 0.7152 * ag * ag + 0.0722 * ab * ab;
+  const bright = Math.sqrt(lum) * 0.75 * cov + Math.max(ar, ag, ab) * 0.25 * cov;
+  const t = clamp(smooth(0.05, 0.36, bright) * Math.sqrt(cov) + grain[i] * 0.04);
+  const k = Math.max(1, Math.round(t * (RAMP.length - 1)));
+  const boost = 1.5 + 0.4 * (1 - cov);
+  let r = ar * boost, g = ag * boost, b = ab * boost;
+  const mx = Math.max(r, g, b);
+  if (mx > 1) { r /= mx; g /= mx; b /= mx; }
+  return { ch: RAMP[k], col: `rgb(${r * 255 | 0},${g * 255 | 0},${b * 255 | 0})` };
+}
+
+// ---------------- rose geometry (built once) -------------------------------
+const G = { pos: [], nor: [], col: [], mat: [], ph: [], idx: [] };
+function surface(nu, nv, f) {
+  const base = G.pos.length / 3, P = [], S = [];
+  for (let j = 0; j <= nv; j++) for (let i = 0; i <= nu; i++) { const s = f(i / nu, j / nv); S.push(s); P.push(s.p); }
+  const at = (i, j) => P[clamp(j, 0, nv) * (nu + 1) + clamp(i, 0, nu)];
+  for (let j = 0; j <= nv; j++) for (let i = 0; i <= nu; i++) {
+    const a = at(i + 1, j), b = at(i - 1, j), c = at(i, j + 1), d = at(i, j - 1);
+    const du = [a[0] - b[0], a[1] - b[1], a[2] - b[2]], dv = [c[0] - d[0], c[1] - d[1], c[2] - d[2]];
+    const n = norm([du[1] * dv[2] - du[2] * dv[1], du[2] * dv[0] - du[0] * dv[2], du[0] * dv[1] - du[1] * dv[0]]);
+    const s = S[j * (nu + 1) + i];
+    G.pos.push(...s.p); G.nor.push(...n); G.col.push(...s.col);
+    G.mat.push(s.ao ?? 1, s.spec ?? 0.3, s.gloss ?? 30, s.fl ?? 0); G.ph.push(s.ph ?? 0);
+  }
+  const w = nu + 1;
+  for (let j = 0; j < nv; j++) for (let i = 0; i < nu; i++) {
+    const a = base + j * w + i;
+    G.idx.push(a, a + 1, a + w + 1, a, a + w + 1, a + w);
+  }
+}
+
+function buildRose() {
+  const T0 = 4 * Math.PI, T1 = 24 * Math.PI;
+  surface(40, 3600, (x, v) => {                     // spiralling petals
+    const t = T0 + v * (T1 - T0);
+    const p = (Math.PI / 2) * Math.exp(-t / (8 * Math.PI));
+    const u = 1 - Math.pow(1 - (3.6 * t % (2 * Math.PI)) / Math.PI, 4) / 2 + Math.sin(15 * t) / 150;
+    const y = 2 * Math.pow(x * x - x, 2) * Math.sin(p);
+    const r = u * (x * Math.sin(p) + y * Math.cos(p));
+    const h = u * (x * Math.cos(p) - y * Math.sin(p));
+    const inner = (t - T0) / (T1 - T0);
+    const ao = (0.2 + 0.8 * smooth(0, 0.75, x)) * (1 - 0.35 * inner);
+    const col = lerp3([0.42, 0.005, 0.03], [0.80, 0.03, 0.07], smooth(0.3, 1, x) * (1 - inner * 0.5));
+    return { p: [r * Math.cos(t), h, r * Math.sin(t)], col, ao, spec: 0.14, gloss: 22,
+             fl: 0.018 * x * x * x * (1 - inner), ph: t * 0.7 };
+  });
+  const GREEN = [0.09, 0.30, 0.06], LEAF = [0.07, 0.36, 0.07];
+  const stemX = y => 0.07 * Math.sin(y * 1.4);
+  surface(24, 24, (a, b) => {                       // hip
+    const th = a * 2 * Math.PI, ph = b * Math.PI;
+    return { p: [0.13 * Math.sin(ph) * Math.cos(th), -0.06 - 0.12 * Math.cos(ph), 0.13 * Math.sin(ph) * Math.sin(th)], col: GREEN, spec: 0.15 };
+  });
+  surface(16, 120, (a, b) => {                      // stem
+    const th = a * 2 * Math.PI, y = -0.1 - b * 1.75, R = 0.045 + 0.006 * b;
+    return { p: [stemX(y) + R * Math.cos(th), y, R * Math.sin(th)], col: GREEN, spec: 0.12, gloss: 20 };
+  });
+  for (let k = 0; k < 5; k++) {                     // sepals
+    const ang = k / 5 * 2 * Math.PI + 0.3, d = [Math.cos(ang), Math.sin(ang)];
+    surface(10, 30, (a, s) => {
+      const w = 0.07 * Math.sin(Math.PI * Math.pow(s, 0.6)) * (1 - s * 0.5) * (a * 2 - 1);
+      const out = 0.12 + s * 0.42, down = -0.08 - s * s * 0.45;
+      return { p: [d[0] * out - d[1] * w, down + Math.abs(w) * 0.4, d[1] * out + d[0] * w], col: [0.08, 0.28, 0.07], spec: 0.1, fl: 0.015 * s * s, ph: k * 1.7 };
+    });
+  }
+  for (const [ty, side] of [[-0.45, 1], [-1.0, -1], [-1.55, 1]]) {   // thorns
+    surface(10, 8, (a, s) => {
+      const th = a * 2 * Math.PI, R = 0.03 * (1 - s);
+      return { p: [stemX(ty) + side * (0.04 + s * 0.09), ty + s * 0.05 + R * Math.cos(th), R * Math.sin(th)], col: [0.35, 0.18, 0.06], spec: 0.2 };
+    });
+  }
+  for (const [ly, side, len, tw, seed] of [[-0.75, 1, 0.8, 0.5, 0], [-1.25, -1, 0.72, -0.4, 2.1]]) {  // leaves
+    const bx = stemX(ly);
+    surface(8, 10, (a, s) => {
+      const th = a * 2 * Math.PI;
+      return { p: [bx + side * s * 0.18, ly + s * 0.06 + 0.015 * Math.cos(th), 0.015 * Math.sin(th)], col: GREEN, fl: 0.01 * s, ph: seed };
+    });
+    surface(30, 60, (a, s) => {
+      const v = a * 2 - 1;
+      let w = 0.3 * Math.pow(Math.sin(Math.PI * s), 0.8) * (1 - 0.35 * s) * len;
+      w *= 1 + 0.07 * Math.abs(Math.sin(s * 38));
+      const along = 0.18 + s * len, lift = 0.25 * s - 0.45 * s * s, fold = 0.12 * v * v * w;
+      const vein = Math.abs(v) < 0.06 ? 1 : Math.pow(Math.abs(Math.sin((s * 9 - Math.abs(v) * 1.5) * Math.PI)), 30) * 0.6;
+      return { p: [bx + side * along, ly + 0.06 + lift + fold + v * w * Math.sin(tw) * 0.4, v * w * Math.cos(tw)],
+               col: lerp3(LEAF, [0.25, 0.55, 0.2], vein * 0.6), ao: 0.75 + 0.25 * (1 - Math.abs(v)), spec: 0.35, gloss: 40,
+               fl: 0.05 * s * s * (0.6 + 0.4 * Math.abs(v)), ph: seed + s * 2.5 };
+    });
+  }
+}
+
+// ---------------- WebGL renderer -------------------------------------------
+const VS = `#version 300 es
+in vec3 aPos; in vec3 aNor; in vec3 aCol; in vec4 aMat; in float aPh;
+uniform float uTime, uSpin, uWind, uGust, uPitch, uYb, uYt;
+uniform vec2 uScale, uCenter;
+out vec3 vCol; out vec3 vN; out vec3 vMat; out float vDepth;
+void main() {
+  vec3 p = aPos, n = aNor;
+  p += n * aMat.w * sin(uTime * 4.5 + aPh) * (0.4 + uGust);          // flutter
+  float c = cos(uSpin), s = sin(uSpin);
+  p = vec3(c * p.x + s * p.z, p.y, -s * p.x + c * p.z);                 // spin
+  n = vec3(c * n.x + s * n.z, n.y, -s * n.x + c * n.z);
+  float h = clamp((aPos.y - uYb) / (uYt - uYb), 0.0, 1.0);
+  float bend = uWind * h * h * 0.24;                                     // wind bends the stem
+  p.x += bend; p.z += bend * 0.35 * sin(uTime * 0.7); p.y -= abs(bend) * h * 0.12;
+  n.x -= uWind * h * 0.25; n = normalize(n);
+  float cp = cos(uPitch), sp = sin(uPitch);
+  vec3 q = vec3(p.x, p.y * cp - p.z * sp, p.z * cp + p.y * sp);
+  vN = vec3(n.x, n.y * cp - n.z * sp, n.z * cp + n.y * sp);
+  vCol = aCol; vMat = aMat.xyz; vDepth = q.z;
+  gl_Position = vec4((q.xy - uCenter) * uScale, -q.z * 0.25, 1.0);
+}`;
+const FS = `#version 300 es
+precision highp float;
+in vec3 vCol; in vec3 vN; in vec3 vMat; in float vDepth;
+uniform vec3 uKey, uHalf, uFill;
+out vec4 o;
+void main() {
+  vec3 n = normalize(vN);
+  if (n.z < 0.0) n = -n;
+  float diff = clamp((dot(n, uKey) + 0.2) / 1.2, 0.0, 1.0);
+  float fill = clamp(dot(n, uFill), 0.0, 1.0) * 0.18;
+  float spec = pow(clamp(dot(n, uHalf), 0.0, 1.0), vMat.z) * vMat.y;
+  float rim = pow(1.0 - clamp(n.z, 0.0, 1.0), 3.0);
+  vec3 c = vCol * (0.03 + (diff * 1.15 + fill + rim * 0.18) * vMat.x)
+         + spec * vMat.x * vec3(1.0, 0.88, 0.88)
+         + rim * max(0.0, -n.x + n.y) * vec3(1.0, 0.72, 0.4) * vCol * 1.6;  // warm rim from the god-ray light
+  c = pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2));
+  o = vec4(c, clamp(vDepth * 0.2 + 0.5, 3.0 / 255.0, 1.0));            // alpha = depth (0 = empty)
+}`;
+// downsample to one pixel per character, with contact shadows between petals
+const VS2 = `#version 300 es
+void main() { vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }`;
+const FS2 = `#version 300 es
+precision highp float;
+uniform sampler2D uTex;
+out vec4 o;
+void main() {
+  ivec2 cell = ivec2(gl_FragCoord.xy), size = textureSize(uTex, 0);
+  vec3 sum = vec3(0.0); float cnt = 0.0;
+  for (int y = 0; y < ${SY}; y++) for (int x = 0; x < ${SX}; x++) {
+    ivec2 pp = cell * ivec2(${SX}, ${SY}) + ivec2(x, y);
+    vec4 t = texelFetch(uTex, pp, 0);
+    if (t.a == 0.0) continue;
+    float occ = 0.0, front = 0.0;
+    for (int k = 0; k < 12; k++) {
+      vec2 dir = vec2(cos(float(k) * 0.5236), sin(float(k) * 0.5236));
+      for (int r = 0; r < 3; r++) {
+        float rad = r == 0 ? 2.0 : (r == 1 ? 5.0 : 9.0);
+        vec4 u = texelFetch(uTex, clamp(pp + ivec2(round(dir * rad)), ivec2(0), size - 1), 0);
+        if (u.a == 0.0) { if (r == 0) front += 1.0; continue; }
+        if (u.a > t.a + 2.5 / 255.0) occ += 1.0;
+        else if (r == 0 && u.a < t.a - 5.0 / 255.0) front += 1.0;
+      }
+    }
+    sum += t.rgb * (1.0 - 0.8 * min(1.0, occ / 12.0)) * (front > 0.0 ? 1.18 : 1.0);
+    cnt += 1.0;
+  }
+  o = vec4(cnt > 0.0 ? sum / cnt : vec3(0.0), cnt / ${SX * SY}.0);
+}`;
+
+let gl, prog, prog2, fbo1, tex1, fbo2, nIdx, U = {}, fit;
+const readBuf = new Uint8Array(COLS * ROWS * 4);
+function compile(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  return p;
+}
+function makeTarget(w, h, depth) {
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  const f = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  if (depth) {
+    const rb = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, rb);
+  }
+  return [f, t];
+}
+function initGL() {
+  gl = document.createElement('canvas').getContext('webgl2', { antialias: false });
+  if (!gl) throw new Error('WebGL2 is not available in this browser');
+  prog = compile(VS, FS); prog2 = compile(VS2, FS2);
+  buildRose();
+  const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+  for (const [name, data, size] of [['aPos', G.pos, 3], ['aNor', G.nor, 3], ['aCol', G.col, 3], ['aMat', G.mat, 4], ['aPh', G.ph, 1]]) {
+    const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+    const loc = gl.getAttribLocation(prog, name);
+    gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+  }
+  const ib = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(G.idx), gl.STATIC_DRAW);
+  nIdx = G.idx.length;
+  [fbo1, tex1] = makeTarget(BW, BH, true);
+  [fbo2] = makeTarget(COLS, ROWS, false);
+  for (const n of ['uTime', 'uSpin', 'uWind', 'uGust', 'uPitch', 'uYb', 'uYt', 'uScale', 'uCenter', 'uKey', 'uHalf', 'uFill'])
+    U[n] = gl.getUniformLocation(prog, n);
+  // framing that fits every spin angle plus sway
+  const PITCH = 0.5, cp = Math.cos(PITCH), sp = Math.sin(PITCH);
+  let R = 0, top = -9, bot = 9, yb = 9, yt = -9;
+  for (let i = 0; i < G.pos.length; i += 3) {
+    const x = G.pos[i], y = G.pos[i + 1], z = G.pos[i + 2], r = Math.hypot(x, z);
+    R = Math.max(R, r); top = Math.max(top, y * cp + r * sp); bot = Math.min(bot, y * cp - r * sp);
+    yb = Math.min(yb, y); yt = Math.max(yt, y);
+  }
+  const sc = Math.min(BW * 0.98 / (2 * (R + 0.2)), BH * 0.97 / (top - bot + 0.1));
+  fit = { PITCH, yb, yt, sx: 2 * sc / BW, sy: 2 * sc / BH, cy: (top + bot) / 2 };
+}
+
+function renderRose(time, wind) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo1);
+  gl.viewport(0, 0, BW, BH);
+  gl.clearColor(0, 0, 0, 0); gl.clearDepth(1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS);
+  gl.useProgram(prog);
+  gl.uniform1f(U.uTime, time); gl.uniform1f(U.uSpin, time * 0.225);
+  gl.uniform1f(U.uWind, wind); gl.uniform1f(U.uGust, Math.abs(wind));
+  gl.uniform1f(U.uPitch, fit.PITCH); gl.uniform1f(U.uYb, fit.yb); gl.uniform1f(U.uYt, fit.yt);
+  gl.uniform2f(U.uScale, fit.sx, fit.sy); gl.uniform2f(U.uCenter, 0, fit.cy);
+  gl.uniform3fv(U.uKey, KEY); gl.uniform3fv(U.uHalf, HALF); gl.uniform3fv(U.uFill, FILL);
+  gl.drawElements(gl.TRIANGLES, nIdx, gl.UNSIGNED_INT, 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo2);
+  gl.viewport(0, 0, COLS, ROWS);
+  gl.disable(gl.DEPTH_TEST);
+  gl.useProgram(prog2);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex1);
+  gl.uniform1i(gl.getUniformLocation(prog2, 'uTex'), 0);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.readPixels(0, 0, COLS, ROWS, gl.RGBA, gl.UNSIGNED_BYTE, readBuf);
+  const cells = new Array(COLS * ROWS);
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    const j = ((ROWS - 1 - r) * COLS + c) * 4, i = r * COLS + c;
+    cells[i] = cellFrom(readBuf[j] / 255, readBuf[j + 1] / 255, readBuf[j + 2] / 255, readBuf[j + 3] / 255, i);
+  }
+  return cells;
+}
+
+// ---------------- the heart (ray-marched once on the CPU) ------------------
+function buildHeart() {
+  const z = new Float32Array(BW * BH).fill(NaN), col = new Float32Array(BW * BH * 3);
+  const HY = 0.35;
+  const F = (x, d, zz) => {
+    const hx = x * Math.cos(HY) - d * Math.sin(HY), hy = x * Math.sin(HY) + d * Math.cos(HY);
+    const q = hx * hx + 2.25 * hy * hy + zz * zz - 1;
+    return q * q * q - hx * hx * zz * zz * zz - 0.1125 * hy * hy * zz * zz * zz;
+  };
+  const s = BW * 0.36, cx = BW / 2, cy = BH * 0.47;
+  for (let py = 0; py < BH; py++) for (let px = 0; px < BW; px++) {
+    const x = (px + 0.5 - cx) / s, zz = (cy - py - 0.5) / s;
+    if (Math.abs(x) > 1.4 || zz > 1.4 || zz < -1.3) continue;
+    let d = -1.4, prev = F(x, d, zz), hit = false;
+    for (; d < 1.4; d += 0.012) { const f = F(x, d + 0.012, zz); if (f < 0 && prev >= 0) { hit = true; break; } prev = f; }
+    if (!hit) continue;
+    let lo = d, hi = d + 0.012;
+    for (let k = 0; k < 12; k++) { const m = (lo + hi) / 2; if (F(x, m, zz) < 0) hi = m; else lo = m; }
+    z[py * BW + px] = hi;
+  }
+  const D = (x, y) => (x < 0 || y < 0 || x >= BW || y >= BH) ? NaN : z[y * BW + x];
+  for (let py = 0; py < BH; py++) for (let px = 0; px < BW; px++) {
+    const d0 = D(px, py); if (isNaN(d0)) continue;
+    const slope = (a, b) => !isNaN(a) && !isNaN(b) ? (a - b) * s / 2 : !isNaN(a) ? (a - d0) * s : !isNaN(b) ? (d0 - b) * s : 0;
+    const n = norm([slope(D(px + 1, py), D(px - 1, py)), slope(D(px, py - 1), D(px, py + 1)), 1]);
+    const base = lerp3([0.40, 0.0, 0.025], [0.80, 0.02, 0.06], n[2]);
+    const diff = clamp((dot(n, KEY) + 0.2) / 1.2), spec = Math.pow(clamp(dot(n, HALF)), 60);
+    const rim = Math.pow(1 - clamp(n[2]), 3), broad = Math.pow(clamp(dot(n, HALF)), 8) * 0.10;
+    const i = (py * BW + px) * 3;
+    for (let k = 0; k < 3; k++) {
+      const v = base[k] * (0.03 + diff * 1.15 + clamp(dot(n, FILL)) * 0.18 + rim * 0.18) + spec * (k ? 0.88 : 1)
+              + rim * Math.max(0, -n[0] + n[1]) * [1, 0.72, 0.4][k] * base[k] * 1.6;
+      col[i + k] = clamp(Math.pow(clamp(v), 1 / 2.2) + broad * (k ? 0.6 : 1));
+    }
+  }
+  const cells = new Array(COLS * ROWS).fill(null);
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    let R = 0, Gg = 0, B = 0, n = 0;
+    for (let y = 0; y < SY; y++) for (let x = 0; x < SX; x++) {
+      const p = (r * SY + y) * BW + c * SX + x;
+      if (isNaN(z[p])) continue;
+      R += col[p * 3]; Gg += col[p * 3 + 1]; B += col[p * 3 + 2]; n++;
+    }
+    if (n) cells[r * COLS + c] = cellFrom(R / n, Gg / n, B / n, n / (SX * SY), r * COLS + c);
+  }
+  return cells;
+}
+
+// ---------------- god rays + dust (ASCII, per frame) ----------------------
+const LX = -COLS * 0.18, LY = -ROWS * 0.3;               // light source, above top-left
+const motes = Array.from({ length: 90 }, () => ({ x: Math.random() * COLS, y: Math.random() * ROWS, s: Math.random() }));
+function rays(occ, time, wind) {
+  const out = new Float32Array(COLS * ROWS);
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    const i = r * COLS + c;
+    if (occ[i]) continue;
+    const dx = LX - c, dy = (LY - r) * 1.67;             // 1.67 = cell height / width
+    const dist = Math.hypot(dx, dy);
+    const ux = (LX - c) / dist * 1.67, uy = (LY - r) / dist; // ~1 cell-width steps toward the light
+    let shadow = 0;                                       // anything between this cell and the light?
+    for (let k = 1; k <= 30; k++) {
+      const sx = Math.round(c + ux * k * 2), sy = Math.round(r + uy * k * 2);
+      if (sx < 0 || sy < 0 || sx >= COLS || sy >= ROWS) break;
+      if (occ[sy * COLS + sx]) shadow += 1 / (1 + k * 0.08);
+    }
+    const vis = clamp(1 - shadow * 0.35);
+    const ang = Math.atan2(dy, dx);
+    let shaft = 0.5 + 0.5 * Math.sin(ang * 46 + Math.sin(ang * 11 + time * 0.25) * 2.5 + time * 0.15);
+    shaft = Math.pow(shaft, 2) * (0.7 + 0.3 * Math.sin(ang * 17 - time * 0.4)) + 0.12;
+    out[i] = vis * shaft * Math.exp(-dist / 330) * 0.95;
+  }
+  for (const m of motes) {                                // drifting dust
+    m.x += 0.05 + wind * 0.08 + Math.sin(time * 0.7 + m.s * 9) * 0.03;
+    m.y += 0.02 + Math.sin(time * 0.5 + m.s * 5) * 0.03;
+    if (m.x > COLS) m.x -= COLS; if (m.x < 0) m.x += COLS;
+    if (m.y > ROWS) m.y -= ROWS;
+  }
+  return out;
+}
+
+// ---------------- display ---------------------------------------------------
+const cvs = document.getElementById('c'), ctx = cvs.getContext('2d');
+let fs, cw;
+function resize() {
+  fs = Math.min(innerHeight * 0.98 / ROWS, innerWidth * 0.98 / (COLS * 0.6));
+  cw = fs * 0.6;
+  const dpr = devicePixelRatio || 1;
+  cvs.style.width = COLS * cw + 'px'; cvs.style.height = ROWS * fs + 'px';
+  cvs.width = Math.round(COLS * cw * dpr); cvs.height = Math.round(ROWS * fs * dpr);
+}
+addEventListener('resize', resize); resize();
+
+let HEART;
+const noise = Array.from({ length: COLS * ROWS }, () => Math.random());
+const SPARK = ".*+:%#&$o";
+const occ = new Uint8Array(COLS * ROWS);
+
+function draw(t, beat, time, wind) {
+  const dpr = devicePixelRatio || 1, W = COLS * cw, H = ROWS * fs;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+  ctx.font = `bold ${fs * 1.12}px "Courier New", Courier, monospace`;
+  ctx.textBaseline = 'top';
+  const ROSE = t < 1 ? renderRose(time, wind) : null;
+  const hx = W / 2, hy = H * 0.47, tt = t * 1.12 - 0.06;
+  const shown = new Array(COLS * ROWS);
+  for (let i = 0; i < COLS * ROWS; i++) {
+    const r = (i / COLS) | 0, k = noise[i] * 0.55 + (1 - r / ROWS) * 0.45;
+    let cell = null;
+    if (tt >= k + 0.06) cell = HEART[i] && { ...HEART[i], heart: true };
+    else if (tt <= k) cell = ROSE && ROSE[i];
+    else if ((ROSE && ROSE[i]) || HEART[i])
+      cell = { ch: SPARK[(Math.random() * SPARK.length) | 0], col: `rgb(255,${190 + (Math.random() * 60 | 0)},120)` };
+    shown[i] = cell; occ[i] = cell ? 1 : 0;
+  }
+  // light shafts behind
+  const L = rays(occ, time, wind);
+  for (let i = 0; i < COLS * ROWS; i++) {
+    const v = L[i] + grain[i] * 0.05;
+    if (v < 0.05) continue;
+    const ch = RAYS[Math.min(RAYS.length - 1, 1 + ((v - 0.05) * 14) | 0)];
+    const a = clamp(v * 1.5);
+    ctx.fillStyle = `rgb(${255 * a | 0},${205 * a | 0},${130 * a | 0})`;
+    ctx.fillText(ch, (i % COLS) * cw, ((i / COLS) | 0) * fs);
+  }
+  for (const m of motes) {
+    const i = (m.y | 0) * COLS + (m.x | 0), v = L[i] || 0;
+    if (v < 0.06) continue;
+    const a = clamp(v * 3.5);
+    ctx.fillStyle = `rgb(${255 * a | 0},${235 * a | 0},${190 * a | 0})`;
+    ctx.fillText(m.s > 0.8 ? '*' : m.s > 0.4 ? '+' : '.', m.x * cw, m.y * fs);
+  }
+  // the rose / heart
+  for (let i = 0; i < COLS * ROWS; i++) {
+    const cell = shown[i];
+    if (!cell) continue;
+    let x = (i % COLS) * cw, y = ((i / COLS) | 0) * fs;
+    if (cell.heart && beat !== 1) { x = hx + (x - hx) * beat; y = hy + (y - hy) * beat; }
+    ctx.fillStyle = cell.col;
+    ctx.fillText(cell.ch, x, y);
+  }
+}
+
+let paused = false, offset = 0, pausedAt = 0;
+addEventListener('click', () => {
+  paused = !paused;
+  if (paused) pausedAt = performance.now(); else offset += performance.now() - pausedAt;
+});
+
+const T = [16000, 3000, 5000, 3000], TOTAL = T.reduce((a, b) => a + b);
+function phase(ms) {
+  let tm = ms % TOTAL;
+  if (tm < T[0]) return 0;
+  if ((tm -= T[0]) < T[1]) return tm / T[1];
+  if ((tm -= T[1]) < T[2]) return 1;
+  return 1 - (tm - T[2]) / T[3];
+}
+function loop(now) {
+  requestAnimationFrame(loop);
+  if (paused) return;
+  const ms = now - offset, time = ms / 1000;
+  const t = phase(ms);
+  const gust = 0.65 + 0.35 * Math.sin(time * 0.23);
+  const wind = (0.55 * Math.sin(time * 0.8) + 0.3 * Math.sin(time * 1.9 + 1.3) + 0.15 * Math.sin(time * 4.7)) * gust;
+  const ph = (time * 1.2) % 1;
+  const beat = t === 1 ? 1 + 0.06 * Math.exp(-ph * 6) * Math.sin(ph * 22) : 1;
+  draw(t, beat, time, wind);
+}
+
+setTimeout(() => {
+  try {
+    initGL();
+    HEART = buildHeart();
+    document.getElementById('hint').textContent = 'click to pause / play';
+    requestAnimationFrame(loop);
+  } catch (e) {
+    document.getElementById('hint').textContent = 'Could not start: ' + e.message;
+  }
+}, 30);
+</script>
+</body>
+</html>
